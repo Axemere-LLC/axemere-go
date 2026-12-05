@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Cohere now fully supports tool calling — the upstream gateway fix landed, closing the gap called
+  out in the 0.3.0 Known Issues.
+
+---
+
+## [0.3.0] - 2026-12-04
+
 ### Added
 - One consistent way to use tool/function calling with every provider — OpenAI, Anthropic,
   Gemini, Bedrock, Vertex, and Cohere all return the same normalized `ToolCalls` list, so you
@@ -64,7 +72,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ### Fixed
 - `gateway`: `Execute()` now correctly extracts response content and model from `result.body` (the gateway's standard response shape) instead of a `provider_response` top-level field that the gateway does not emit.
 
-[Unreleased]: https://github.com/Axemere-LLC/axemere-go/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Axemere-LLC/axemere-go/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Axemere-LLC/axemere-go/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Axemere-LLC/axemere-go/compare/v0.1.7...v0.2.0
 [0.1.7]: https://github.com/Axemere-LLC/axemere-go/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/Axemere-LLC/axemere-go/releases/tag/v0.1.6

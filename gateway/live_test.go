@@ -259,6 +259,48 @@ func TestLive_BedrockVertex_ToolCalls(t *testing.T) {
 	}
 }
 
+// TestLive_Cohere_ToolCalls pins a fix: Cohere's explicit-mode connector used
+// to drop every param besides model/messages/max_tokens, so tools/tool_choice
+// never reached Cohere at all (mvgc#624). Fixed server-side and independently
+// re-verified live against Execute() (not proxy mode, which mvgc's own fix
+// verification used).
+func TestLive_Cohere_ToolCalls(t *testing.T) {
+	token := skipIfNoToken(t)
+	c := makeLiveClient(t, token)
+
+	resp := executeOrSkipMissingCredential(t, c, "cohere", gateway.ExecuteRequest{
+		Provider: "cohere",
+		Model:    "command-a-03-2025",
+		Messages: []gateway.Message{{Role: "user", Content: "What is the weather in Boston? You MUST call the get_weather function."}},
+		Params: map[string]any{
+			"max_tokens": 200,
+			"tools": []any{
+				map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name":        "get_weather",
+						"description": "Get the current weather for a location",
+						"parameters": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"location": map[string]any{"type": "string", "description": "City name"},
+							},
+							"required": []any{"location"},
+						},
+					},
+				},
+			},
+			"tool_choice": "required",
+		},
+	})
+	if len(resp.ToolCalls) != 1 {
+		t.Fatalf("want 1 tool call, got %d: %+v", len(resp.ToolCalls), resp.ToolCalls)
+	}
+	if resp.ToolCalls[0].Name != "get_weather" {
+		t.Errorf("want tool name get_weather, got %q", resp.ToolCalls[0].Name)
+	}
+}
+
 // TestLive_Anthropic_ToolDefinitionTranslation pins the fix for a real bug:
 // Anthropic's API rejects OpenAI-shaped tools outright with a 400 ("Input
 // tag 'function' ... does not match any of the expected tags"). An
