@@ -2,20 +2,24 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](../LICENSE)
 
-Eight standalone programs covering the gateway's core capabilities. Each compiles and runs independently against a local or managed gateway.
+Fourteen standalone programs covering the gateway's core capabilities. Each compiles and runs independently against a local or managed gateway.
 
 ## Setup
 
+Run from this `examples/` directory — `.env` lives here, not in the SDK root.
+
 ```bash
+cd examples
 cp .env.example .env
 # Edit .env to match your gateway
-go run ./examples/01_basic_chat/
+go run ./01_basic_chat/
 ```
 
 Or run all examples and see a pass/fail summary:
 
 ```bash
-bash examples/run_all.sh
+cd examples
+bash run_all.sh
 # Skip specific examples:  --skip 5,6
 # Run only specific ones:  --only 1,2,3
 ```
@@ -34,6 +38,10 @@ bash examples/run_all.sh
 | 08 | `08_routing_modes` | Path-prefix routing via `ProxyURL`; explicit `X-MVGC-Target-Host` header override; Azure graceful skip |
 | 09 | `09_openai_sdk` | Official `openai-go` SDK pointed at `cfg.ProxyURL("openai")`; single completion; multi-turn history |
 | 10 | `10_anthropic_sdk` | Official `anthropic-sdk-go` pointed at `cfg.ProxyURL("anthropic")`; single message; multi-turn history |
+| 11 | `11_gemini_explicit` | `client.Execute()` against Gemini (explicit mode); OpenAI-shaped tool definition translated and called |
+| 12 | `12_gemini_sdk` | Official `google.golang.org/genai` pointed at `cfg.ProxyURL("gemini")`; custom Transport strips the SDK's fixed credential header; single generation; multi-turn chat |
+| 13 | `13_cohere_sdk` | Raw `net/http` to Cohere's `/v2/chat` with `X-MVGC-Target-Host`; single chat; multi-turn |
+| 14 | `14_openai_compat_providers` | Generic explicit + proxy mode pattern covering any openai_compat provider (deepseek, mistral, xai, etc.) |
 
 ## Environment variables
 

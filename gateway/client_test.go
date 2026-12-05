@@ -273,6 +273,954 @@ func TestExecute_Anthropic_CallerMaxTokensOverridesDefault(t *testing.T) {
 	}
 }
 
+func TestExecute_Gemini_BuildsContentsShape(t *testing.T) {
+	var captured map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		response := map[string]any{
+			"record_id": "rec_gem_1",
+			"provider_response": map[string]any{
+				"candidates": []any{
+					map[string]any{"content": map[string]any{"parts": []any{
+						map[string]any{"text": "hi from gemini"},
+					}}},
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{
+			{Role: "user", Content: "hello"},
+			{Role: "assistant", Content: "hi there"},
+		},
+		Provider: "gemini",
+		Model:    "gemini-1.5-pro",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	action := captured["action"].(map[string]any)
+	params := action["params"].(map[string]any)
+
+	if _, hasMessages := params["messages"]; hasMessages {
+		t.Error("gemini params must not contain a \"messages\" key — the API has no such field")
+	}
+	contents, ok := params["contents"].([]any)
+	if !ok || len(contents) != 2 {
+		t.Fatalf("want contents array of len 2, got %v", params["contents"])
+	}
+	first := contents[0].(map[string]any)
+	if first["role"] != "user" {
+		t.Errorf("want first content role=user, got %v", first["role"])
+	}
+	firstParts := first["parts"].([]any)[0].(map[string]any)
+	if firstParts["text"] != "hello" {
+		t.Errorf("want first part text=hello, got %v", firstParts["text"])
+	}
+	second := contents[1].(map[string]any)
+	if second["role"] != "model" {
+		t.Errorf("want assistant role mapped to \"model\", got %v", second["role"])
+	}
+
+	if resp.Content != "hi from gemini" {
+		t.Errorf("want content %q, got %q", "hi from gemini", resp.Content)
+	}
+}
+
+func TestExecute_Gemini_FoldsTemperatureAndMaxTokensIntoGenerationConfig(t *testing.T) {
+	var captured map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"record_id": "rec_gem_2"})
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	_, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "gemini",
+		Model:    "gemini-1.5-pro",
+		Params: map[string]any{
+			"temperature": 0.7,
+			"max_tokens":  500,
+			"topP":        0.9,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	action := captured["action"].(map[string]any)
+	params := action["params"].(map[string]any)
+
+	if _, hasTemp := params["temperature"]; hasTemp {
+		t.Error("temperature must not be a top-level gemini param — Gemini's API rejects unknown top-level fields")
+	}
+	if _, hasMaxTokens := params["max_tokens"]; hasMaxTokens {
+		t.Error("max_tokens must not be a top-level gemini param")
+	}
+
+	genConfig, ok := params["generationConfig"].(map[string]any)
+	if !ok {
+		t.Fatalf("want generationConfig map, got %v", params["generationConfig"])
+	}
+	if genConfig["temperature"] != 0.7 {
+		t.Errorf("want generationConfig.temperature=0.7, got %v", genConfig["temperature"])
+	}
+	if genConfig["maxOutputTokens"] != float64(500) {
+		t.Errorf("want generationConfig.maxOutputTokens=500, got %v", genConfig["maxOutputTokens"])
+	}
+	if params["topP"] != 0.9 {
+		t.Errorf("want unrelated extra param topP to pass through unchanged, got %v", params["topP"])
+	}
+}
+
+func TestExecute_Success_AnthropicStyle_ConcatenatesMultipleTextBlocks(t *testing.T) {
+	// Reproduces axemere-sdks#13: extended-thinking / interleaved-thinking
+	// responses carry multiple blocks in "content"; only the first was being
+	// read, silently dropping the rest.
+	response := map[string]any{
+		"record_id": "rec_ant_multi",
+		"provider_response": map[string]any{
+			"content": []any{
+				map[string]any{"type": "thinking", "thinking": "reasoning..."},
+				map[string]any{"type": "text", "text": "a"},
+				map[string]any{"type": "text", "text": "b"},
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "anthropic",
+		Model:    "claude-3-opus-20240229",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if resp.Content != "ab" {
+		t.Errorf("want concatenated content %q, got %q", "ab", resp.Content)
+	}
+}
+
+func TestExecute_Success_GeminiStyle(t *testing.T) {
+	// Reproduces axemere-sdks#12 for Go: extractContent had no Gemini branch
+	// at all, so a successful Gemini response silently came back empty.
+	response := map[string]any{
+		"record_id": "rec_gem_content",
+		"provider_response": map[string]any{
+			"candidates": []any{
+				map[string]any{"content": map[string]any{"parts": []any{
+					map[string]any{"text": "Hello "},
+					map[string]any{"text": "from Gemini"},
+				}}},
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "gemini",
+		Model:    "gemini-1.5-pro",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if resp.Content != "Hello from Gemini" {
+		t.Errorf("want concatenated content %q, got %q", "Hello from Gemini", resp.Content)
+	}
+}
+
+func TestExecute_OpenAI_ToolCallsPassThrough(t *testing.T) {
+	response := map[string]any{
+		"record_id": "rec_tc_openai",
+		"result": map[string]any{
+			"status_code": 200,
+			"body": map[string]any{
+				"choices": []any{
+					map[string]any{"message": map[string]any{
+						"content": nil,
+						"tool_calls": []any{
+							map[string]any{
+								"id":   "call_abc123",
+								"type": "function",
+								"function": map[string]any{
+									"name":      "get_weather",
+									"arguments": `{"city":"NYC"}`,
+								},
+							},
+						},
+					}},
+				},
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "weather in NYC?"}},
+		Provider: "openai",
+		Model:    "gpt-4o",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 {
+		t.Fatalf("want 1 tool call, got %d", len(resp.ToolCalls))
+	}
+	tc := resp.ToolCalls[0]
+	if tc.ID != "call_abc123" || tc.Name != "get_weather" || tc.Arguments != `{"city":"NYC"}` {
+		t.Errorf("unexpected tool call: %+v", tc)
+	}
+}
+
+func TestExecute_BedrockVertex_ToolCallsPassThrough(t *testing.T) {
+	// Pins mvgc#619's fix: bedrock/vertex rewrite native (Claude-on-Bedrock,
+	// Claude/Gemini-on-Vertex) responses into OpenAI chat-completion shape
+	// server-side, now including tool_calls, so these route through the same
+	// OpenAI-shape extraction branch as native openai. Shape taken verbatim
+	// from a real gateway response and independently live-verified through
+	// this SDK's own Execute() (not just the proxy route) once mvgc#633 (the
+	// Execute-path request-construction gap) was fixed — see
+	// TestLive_BedrockVertex_ToolCalls in live_test.go for the live
+	// round-trip; this one just pins client-side parsing with a mock server.
+	for _, provider := range []string{"bedrock", "vertex"} {
+		t.Run(provider, func(t *testing.T) {
+			response := map[string]any{
+				"record_id": "rec_tc_bedrock",
+				"result": map[string]any{
+					"status_code": 200,
+					"body": map[string]any{
+						"choices": []any{
+							map[string]any{
+								"message": map[string]any{
+									"content": nil,
+									"tool_calls": []any{
+										map[string]any{
+											"id":   "tooluse_UC3P3eQqEs631dzYUXuobf",
+											"type": "function",
+											"function": map[string]any{
+												"name":      "get_weather",
+												"arguments": `{"location":"Boston"}`,
+											},
+										},
+									},
+								},
+								"finish_reason": "tool_calls",
+							},
+						},
+					},
+				},
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(response)
+			}))
+			defer srv.Close()
+
+			c := makeClient(t, srv.URL)
+			resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+				Messages: []gateway.Message{{Role: "user", Content: "weather in Boston?"}},
+				Provider: provider,
+				Model:    "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+			})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if len(resp.ToolCalls) != 1 {
+				t.Fatalf("want 1 tool call, got %d", len(resp.ToolCalls))
+			}
+			tc := resp.ToolCalls[0]
+			if tc.ID != "tooluse_UC3P3eQqEs631dzYUXuobf" || tc.Name != "get_weather" || tc.Arguments != `{"location":"Boston"}` {
+				t.Errorf("unexpected tool call: %+v", tc)
+			}
+		})
+	}
+}
+
+func TestExecute_Cohere_ExtractsContentFromMessageBlock(t *testing.T) {
+	// Fixture-verified: this is mvgc's own captured response
+	// (internal/connectors/cohere/testdata/chat_plain.json). Cohere's v2
+	// /v2/chat has NO "choices" array — message sits at the top level, and
+	// its content is an array of blocks (like Anthropic), not a plain
+	// string like OpenAI.
+	response := map[string]any{
+		"record_id": "rec_cohere",
+		"result": map[string]any{
+			"status_code": 200,
+			"body": map[string]any{
+				"id": "7f657b27-0a03-4b3a-bd46-a43359a8d0a7",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": []any{map[string]any{"type": "text", "text": "Hello there, human!"}},
+				},
+				"finish_reason": "COMPLETE",
+				"usage": map[string]any{
+					"billed_units": map[string]any{"input_tokens": 7, "output_tokens": 5},
+					"tokens":       map[string]any{"input_tokens": 208, "output_tokens": 6},
+				},
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "cohere",
+		Model:    "command-r",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if resp.Content != "Hello there, human!" {
+		t.Errorf("want content %q, got %q", "Hello there, human!", resp.Content)
+	}
+}
+
+func TestExecute_Cohere_ToolCallsExtractedFromMessageBlock(t *testing.T) {
+	// NOT fixture-verified (no live Cohere credential was available to
+	// capture a real tool-calling response) — based on Cohere's documented
+	// v2 API, which deliberately mirrors OpenAI's tool_calls shape at
+	// message.tool_calls[]. Re-verify against a live response if this ever
+	// becomes available; see axemere-sdks#11 Group C.
+	response := map[string]any{
+		"record_id": "rec_cohere_tc",
+		"result": map[string]any{
+			"status_code": 200,
+			"body": map[string]any{
+				"message": map[string]any{
+					"role":      "assistant",
+					"tool_plan": "I will check the weather.",
+					"tool_calls": []any{
+						map[string]any{
+							"id":   "get_weather_1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "get_weather",
+								"arguments": `{"location":"Boston"}`,
+							},
+						},
+					},
+				},
+				"finish_reason": "TOOL_CALL",
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "weather in Boston?"}},
+		Provider: "cohere",
+		Model:    "command-r",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 {
+		t.Fatalf("want 1 tool call, got %d", len(resp.ToolCalls))
+	}
+	tc := resp.ToolCalls[0]
+	if tc.ID != "get_weather_1" || tc.Name != "get_weather" || tc.Arguments != `{"location":"Boston"}` {
+		t.Errorf("unexpected tool call: %+v", tc)
+	}
+}
+
+func TestExecute_Anthropic_ToolUseBlocksExtracted(t *testing.T) {
+	response := map[string]any{
+		"record_id": "rec_tc_ant",
+		"provider_response": map[string]any{
+			"content": []any{
+				map[string]any{"type": "text", "text": "Let me check."},
+				map[string]any{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": map[string]any{"city": "NYC"}},
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "weather in NYC?"}},
+		Provider: "anthropic",
+		Model:    "claude-3-5-sonnet-20241022",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 {
+		t.Fatalf("want 1 tool call, got %d", len(resp.ToolCalls))
+	}
+	tc := resp.ToolCalls[0]
+	if tc.ID != "toolu_1" || tc.Name != "get_weather" {
+		t.Errorf("unexpected tool call: %+v", tc)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil || args["city"] != "NYC" {
+		t.Errorf("want arguments {\"city\":\"NYC\"}, got %q", tc.Arguments)
+	}
+}
+
+func TestExecute_Gemini_FunctionCallExtractedWithSynthesizedID(t *testing.T) {
+	response := map[string]any{
+		"record_id": "rec_tc_gem",
+		"provider_response": map[string]any{
+			"candidates": []any{
+				map[string]any{"content": map[string]any{"parts": []any{
+					map[string]any{"functionCall": map[string]any{"name": "get_weather", "args": map[string]any{"city": "NYC"}}},
+				}}},
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "weather in NYC?"}},
+		Provider: "gemini",
+		Model:    "gemini-2.0-flash",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 {
+		t.Fatalf("want 1 tool call, got %d", len(resp.ToolCalls))
+	}
+	tc := resp.ToolCalls[0]
+	if !strings.HasPrefix(tc.ID, "call_") {
+		t.Errorf("want synthesized id with call_ prefix, got %q", tc.ID)
+	}
+	if tc.Name != "get_weather" {
+		t.Errorf("want name get_weather, got %q", tc.Name)
+	}
+}
+
+func TestExecute_Gemini_FunctionCallPreservesExistingID(t *testing.T) {
+	response := map[string]any{
+		"record_id": "rec_tc_gem_id",
+		"provider_response": map[string]any{
+			"candidates": []any{
+				map[string]any{"content": map[string]any{"parts": []any{
+					map[string]any{"functionCall": map[string]any{"id": "gem_call_1", "name": "get_weather", "args": map[string]any{}}},
+				}}},
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "weather?"}},
+		Provider: "gemini",
+		Model:    "gemini-2.0-flash",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if resp.ToolCalls[0].ID != "gem_call_1" {
+		t.Errorf("want preserved id gem_call_1, got %q", resp.ToolCalls[0].ID)
+	}
+}
+
+func TestExecute_NoToolCalls_ReturnsNil(t *testing.T) {
+	response := map[string]any{
+		"record_id": "rec_no_tc",
+		"result": map[string]any{
+			"status_code": 200,
+			"body":        map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": "hello"}}}},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "openai",
+		Model:    "gpt-4o",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(resp.ToolCalls) != 0 {
+		t.Errorf("want no tool calls, got %+v", resp.ToolCalls)
+	}
+}
+
+func TestExecute_Gemini_TranslatesOpenAIShapedTools(t *testing.T) {
+	var captured map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"record_id": "rec_gem_tools"})
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	_, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "weather?"}},
+		Provider: "gemini",
+		Model:    "gemini-2.0-flash",
+		Params: map[string]any{
+			"tools": []any{
+				map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name":        "get_weather",
+						"description": "Get the weather",
+						"parameters": map[string]any{
+							"type":                 "object",
+							"properties":           map[string]any{"city": map[string]any{"type": "string"}},
+							"additionalProperties": false,
+						},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	action := captured["action"].(map[string]any)
+	params := action["params"].(map[string]any)
+	tools := params["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("want 1 tool entry, got %d", len(tools))
+	}
+	toolBlock := tools[0].(map[string]any)
+	declarations := toolBlock["functionDeclarations"].([]any)
+	if len(declarations) != 1 {
+		t.Fatalf("want 1 functionDeclaration, got %d", len(declarations))
+	}
+	decl := declarations[0].(map[string]any)
+	if decl["name"] != "get_weather" || decl["description"] != "Get the weather" {
+		t.Errorf("unexpected declaration: %+v", decl)
+	}
+	declParams := decl["parameters"].(map[string]any)
+	if _, has := declParams["additionalProperties"]; has {
+		t.Error("additionalProperties must be stripped from Gemini function parameters")
+	}
+}
+
+func TestExecute_Gemini_StripsUnsupportedSchemaFieldsRecursively(t *testing.T) {
+	var captured map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"record_id": "rec_gem_tools_nested"})
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	_, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "gemini",
+		Model:    "gemini-2.0-flash",
+		Params: map[string]any{
+			"tools": []any{
+				map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name": "nested",
+						"parameters": map[string]any{
+							"type":                 "object",
+							"additionalProperties": false,
+							"strict":               true,
+							"properties": map[string]any{
+								"address": map[string]any{
+									"type":                 "object",
+									"additionalProperties": false,
+									"properties":           map[string]any{"city": map[string]any{"type": "string"}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	action := captured["action"].(map[string]any)
+	params := action["params"].(map[string]any)
+	decl := params["tools"].([]any)[0].(map[string]any)["functionDeclarations"].([]any)[0].(map[string]any)
+	declParams := decl["parameters"].(map[string]any)
+	if _, has := declParams["additionalProperties"]; has {
+		t.Error("additionalProperties must be stripped at the top level")
+	}
+	if _, has := declParams["strict"]; has {
+		t.Error("strict must be stripped")
+	}
+	address := declParams["properties"].(map[string]any)["address"].(map[string]any)
+	if _, has := address["additionalProperties"]; has {
+		t.Error("additionalProperties must be stripped recursively from nested schemas")
+	}
+}
+
+func TestExecute_Gemini_LeavesNativeToolBlocksUnchanged(t *testing.T) {
+	var captured map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"record_id": "rec_gem_tools_native"})
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	_, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "gemini",
+		Model:    "gemini-2.0-flash",
+		Params: map[string]any{
+			"tools": []any{
+				map[string]any{"functionDeclarations": []any{map[string]any{"name": "already_native"}}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	action := captured["action"].(map[string]any)
+	params := action["params"].(map[string]any)
+	tools := params["tools"].([]any)
+	toolBlock := tools[0].(map[string]any)
+	if _, isNative := toolBlock["functionDeclarations"]; !isNative {
+		t.Errorf("want native tool block left unchanged, got %+v", toolBlock)
+	}
+}
+
+func TestExecute_Gemini_TranslatesToolChoiceIntoToolConfig(t *testing.T) {
+	// Live-verified: Gemini's real API rejects a top-level tool_choice field
+	// outright with a 400 ("Unknown name \"tool_choice\": Cannot find
+	// field."). All four shapes below are live-verified to produce the
+	// expected behavior, including "none" genuinely suppressing tool use
+	// (unlike Anthropic's tool_choice="none", which doesn't).
+	tests := []struct {
+		name       string
+		openai     any
+		wantConfig map[string]any
+	}{
+		{"auto", "auto", map[string]any{"mode": "AUTO"}},
+		{"required", "required", map[string]any{"mode": "ANY"}},
+		{"none", "none", map[string]any{"mode": "NONE"}},
+		{
+			"force-specific-tool",
+			map[string]any{"type": "function", "function": map[string]any{"name": "get_weather"}},
+			map[string]any{"mode": "ANY", "allowedFunctionNames": []any{"get_weather"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&captured)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"record_id": "rec_gem_tool_choice"})
+			}))
+			defer srv.Close()
+
+			c := makeClient(t, srv.URL)
+			_, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+				Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+				Provider: "gemini",
+				Model:    "gemini-3.8-flash",
+				Params:   map[string]any{"tool_choice": tc.openai},
+			})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			action := captured["action"].(map[string]any)
+			params := action["params"].(map[string]any)
+			if _, has := params["tool_choice"]; has {
+				t.Error("want tool_choice key removed from outgoing params")
+			}
+			toolConfig := params["toolConfig"].(map[string]any)
+			fcc := toolConfig["functionCallingConfig"].(map[string]any)
+			if fcc["mode"] != tc.wantConfig["mode"] {
+				t.Errorf("mode = %v, want %v", fcc["mode"], tc.wantConfig["mode"])
+			}
+			if want, ok := tc.wantConfig["allowedFunctionNames"]; ok {
+				got, _ := json.Marshal(fcc["allowedFunctionNames"])
+				wantJSON, _ := json.Marshal(want)
+				if string(got) != string(wantJSON) {
+					t.Errorf("allowedFunctionNames = %s, want %s", got, wantJSON)
+				}
+			}
+		})
+	}
+}
+
+func TestExecute_NonGemini_ToolsPassThroughUntouched(t *testing.T) {
+	var captured map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"record_id": "rec_openai_tools"})
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	_, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "openai",
+		Model:    "gpt-4o",
+		Params: map[string]any{
+			"tools": []any{
+				map[string]any{"type": "function", "function": map[string]any{"name": "get_weather", "parameters": map[string]any{}}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	action := captured["action"].(map[string]any)
+	params := action["params"].(map[string]any)
+	tools := params["tools"].([]any)
+	tool := tools[0].(map[string]any)
+	if tool["type"] != "function" {
+		t.Errorf("want openai tool shape left untouched, got %+v", tool)
+	}
+}
+
+func TestExecute_Anthropic_TranslatesOpenAIShapedTools(t *testing.T) {
+	// Live-verified: Anthropic's real API rejects OpenAI-shaped tools
+	// outright with a 400 ("Input tag 'function' ... does not match any of
+	// the expected tags"). This translation is what makes a real tool call
+	// work at all.
+	var captured map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"record_id": "rec_ant_tools"})
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	_, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "weather?"}},
+		Provider: "anthropic",
+		Model:    "claude-haiku-4-5-20251001",
+		Params: map[string]any{
+			"tools": []any{
+				map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name":        "get_weather",
+						"description": "Get the weather",
+						"parameters": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{"city": map[string]any{"type": "string"}},
+						},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	action := captured["action"].(map[string]any)
+	params := action["params"].(map[string]any)
+	tools := params["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("want 1 tool entry, got %d", len(tools))
+	}
+	tool := tools[0].(map[string]any)
+	if tool["name"] != "get_weather" || tool["description"] != "Get the weather" {
+		t.Errorf("unexpected tool: %+v", tool)
+	}
+	if _, has := tool["input_schema"]; !has {
+		t.Error("want parameters renamed to input_schema")
+	}
+	if _, has := tool["type"]; has {
+		t.Error("want the OpenAI type/function wrapper removed")
+	}
+}
+
+func TestExecute_Anthropic_LeavesNativeToolBlocksUnchanged(t *testing.T) {
+	var captured map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"record_id": "rec_ant_tools_native"})
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	_, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "anthropic",
+		Model:    "claude-haiku-4-5-20251001",
+		Params: map[string]any{
+			"tools": []any{
+				map[string]any{"name": "already_native", "input_schema": map[string]any{"type": "object"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	action := captured["action"].(map[string]any)
+	params := action["params"].(map[string]any)
+	tool := params["tools"].([]any)[0].(map[string]any)
+	if tool["name"] != "already_native" {
+		t.Errorf("want native tool block left unchanged, got %+v", tool)
+	}
+}
+
+func TestExecute_Anthropic_TranslatesToolChoice(t *testing.T) {
+	// "auto" and "required"/force-specific are live-verified to produce the
+	// expected behavior; "none" is live-verified only as syntactically
+	// accepted (no 400) — see translateAnthropicToolChoice's doc comment.
+	tests := []struct {
+		name       string
+		openai     any
+		wantChoice map[string]any
+	}{
+		{"auto", "auto", map[string]any{"type": "auto"}},
+		{"required", "required", map[string]any{"type": "any"}},
+		{"none", "none", map[string]any{"type": "none"}},
+		{
+			"force-specific-tool",
+			map[string]any{"type": "function", "function": map[string]any{"name": "get_weather"}},
+			map[string]any{"type": "tool", "name": "get_weather"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&captured)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"record_id": "rec_ant_tool_choice"})
+			}))
+			defer srv.Close()
+
+			c := makeClient(t, srv.URL)
+			_, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+				Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+				Provider: "anthropic",
+				Model:    "claude-haiku-4-5-20251001",
+				Params:   map[string]any{"tool_choice": tc.openai},
+			})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			action := captured["action"].(map[string]any)
+			params := action["params"].(map[string]any)
+			got := params["tool_choice"].(map[string]any)
+			if got["type"] != tc.wantChoice["type"] || got["name"] != tc.wantChoice["name"] {
+				t.Errorf("tool_choice = %+v, want %+v", got, tc.wantChoice)
+			}
+		})
+	}
+}
+
+func TestExecute_Anthropic_ToolChoicePassthroughWhenAlreadyNative(t *testing.T) {
+	var captured map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"record_id": "rec_ant_tool_choice_native"})
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	_, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "anthropic",
+		Model:    "claude-haiku-4-5-20251001",
+		Params:   map[string]any{"tool_choice": map[string]any{"type": "tool", "name": "get_weather"}},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	action := captured["action"].(map[string]any)
+	params := action["params"].(map[string]any)
+	got := params["tool_choice"].(map[string]any)
+	if got["type"] != "tool" || got["name"] != "get_weather" {
+		t.Errorf("want native tool_choice left unchanged, got %+v", got)
+	}
+}
+
 func TestExecute_UpstreamProviderError(t *testing.T) {
 	// Reproduces a real gateway response: the gateway's own HTTP status and
 	// decision are both "success" (200, allow), but the upstream provider
@@ -396,7 +1344,7 @@ func TestExecute_QuotaExceeded(t *testing.T) {
 func TestExecute_GatewayTimeout(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusGatewayTimeout)
-		fmt.Fprint(w, `{}`)
+		_, _ = fmt.Fprint(w, `{}`)
 	}))
 	defer srv.Close()
 
@@ -419,7 +1367,7 @@ func TestExecute_GenericError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprint(w, `{"message":"internal server error"}`)
+		_, _ = fmt.Fprint(w, `{"message":"internal server error"}`)
 	}))
 	defer srv.Close()
 
@@ -506,7 +1454,7 @@ func TestStream_BasicSSE(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, sseBody)
+		_, _ = fmt.Fprint(w, sseBody)
 	}))
 	defer srv.Close()
 

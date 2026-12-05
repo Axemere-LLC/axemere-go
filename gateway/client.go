@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"strings"
@@ -74,7 +75,7 @@ func (c *Client) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteRespo
 		}
 		return nil, &GatewayError{Message: err.Error(), Err: err}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	respBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -132,7 +133,7 @@ func (c *Client) Stream(ctx context.Context, req ExecuteRequest) (<-chan StreamC
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		respBytes, _ := io.ReadAll(resp.Body)
 		_, parseErr := parseExecuteResponse(resp.StatusCode, respBytes)
 		if parseErr != nil {
@@ -146,7 +147,7 @@ func (c *Client) Stream(ctx context.Context, req ExecuteRequest) (<-chan StreamC
 
 	ch := make(chan StreamChunk, 8)
 	go func() {
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		defer close(ch)
 		readSSE(ctx, resp.Body, ch)
 	}()
@@ -192,26 +193,33 @@ func (c *Client) buildRequest(req ExecuteRequest) (actionRequest, providerRoute,
 
 	// Build params: model + messages first, then caller overrides.
 	var params map[string]any
-	if provider == "anthropic" {
+	switch route.format {
+	case "anthropic":
 		params = buildAnthropicParams(model, req.Messages)
-	} else {
+		maps.Copy(params, req.Params)
+		if tools, ok := params["tools"]; ok {
+			params["tools"] = translateAnthropicTools(tools)
+		}
+		if choice, ok := params["tool_choice"]; ok {
+			params["tool_choice"] = translateAnthropicToolChoice(choice)
+		}
+	case "gemini":
+		// buildGeminiParams consumes req.Params itself: temperature/max_tokens
+		// fold into generationConfig instead of landing as invalid top-level
+		// keys, which Gemini's API rejects outright.
+		params = buildGeminiParams(req.Messages, req.Params)
+	default:
 		params = map[string]any{
 			"model":    model,
 			"messages": req.Messages,
 		}
-	}
-	for k, v := range req.Params {
-		params[k] = v
+		maps.Copy(params, req.Params)
 	}
 
 	// Merge labels: config base, then per-call overrides.
 	labels := make(map[string]string, len(c.cfg.Labels)+len(req.Labels))
-	for k, v := range c.cfg.Labels {
-		labels[k] = v
-	}
-	for k, v := range req.Labels {
-		labels[k] = v
-	}
+	maps.Copy(labels, c.cfg.Labels)
+	maps.Copy(labels, req.Labels)
 	if len(labels) == 0 {
 		labels = nil
 	}
@@ -303,6 +311,229 @@ func buildAnthropicParams(model string, messages []Message) map[string]any {
 		params["system"] = system
 	}
 	return params
+}
+
+// translateAnthropicTools converts OpenAI-shaped function tools into
+// Anthropic's custom-tool shape. Anthropic's "type" field is a discriminator
+// for its own built-in tools (bash_20250124, web_search_20250305, etc.) plus
+// "custom" — it has no "type": "function" convention, and its schema field
+// is "input_schema", not "parameters". A caller sending OpenAI-shaped tools
+// gets a hard 400 from Anthropic's real API today. Native Anthropic tool
+// blocks (anything without "type": "function") pass through unchanged, so
+// callers who already speak Anthropic's format directly aren't
+// double-converted.
+func translateAnthropicTools(tools any) any {
+	list, ok := tools.([]any)
+	if !ok {
+		return tools
+	}
+
+	translated := make([]any, len(list))
+	for i, tool := range list {
+		t, ok := tool.(map[string]any)
+		if !ok {
+			translated[i] = tool
+			continue
+		}
+		fn, ok := t["function"].(map[string]any)
+		if t["type"] != "function" || !ok {
+			translated[i] = tool
+			continue
+		}
+		entry := map[string]any{"name": fn["name"]}
+		if desc, ok := fn["description"]; ok {
+			entry["description"] = desc
+		}
+		if params, ok := fn["parameters"]; ok {
+			entry["input_schema"] = params
+		}
+		translated[i] = entry
+	}
+	return translated
+}
+
+// translateAnthropicToolChoice converts OpenAI-shaped tool_choice into
+// Anthropic's shape. OpenAI: "auto" | "required" | "none" |
+// {"type":"function","function":{"name":...}}. Anthropic: {"type":"auto"} |
+// {"type":"any"} | {"type":"none"} | {"type":"tool","name":...}. A value
+// already shaped like Anthropic's (no "function" key) passes through
+// unchanged.
+//
+// "auto", "required", and forcing a specific tool are live-verified:
+// Anthropic returns the expected tool_use behavior for each. "none" is
+// syntactically accepted by Anthropic's API (no error) but, in testing, did
+// NOT suppress tool use the way OpenAI's "none" does — the model still
+// called the tool. That looks like a real semantic difference on
+// Anthropic's side (it may not support true tool suppression while tools
+// are listed), not a bug in this translation, but treat "none" as
+// best-effort until confirmed further.
+func translateAnthropicToolChoice(choice any) any {
+	switch choice {
+	case "auto":
+		return map[string]any{"type": "auto"}
+	case "required":
+		return map[string]any{"type": "any"}
+	case "none":
+		return map[string]any{"type": "none"}
+	}
+	if c, ok := choice.(map[string]any); ok && c["type"] == "function" {
+		if fn, ok := c["function"].(map[string]any); ok {
+			if name, ok := fn["name"]; ok {
+				return map[string]any{"type": "tool", "name": name}
+			}
+		}
+	}
+	return choice
+}
+
+// translateGeminiToolChoice converts OpenAI-shaped tool_choice into Gemini's
+// toolConfig shape. Gemini's real API has no top-level tool_choice field at
+// all — sending one gets a flat 400 ("Unknown name \"tool_choice\": Cannot
+// find field."). Tool-use steering lives at
+// toolConfig.functionCallingConfig.mode (AUTO | ANY | NONE), plus
+// allowedFunctionNames to force a specific tool. The caller is responsible
+// for moving the key from "tool_choice" to "toolConfig" in the outgoing
+// params — this only translates the value. Live-verified: all four shapes
+// below produce the expected behavior, including "none" genuinely
+// suppressing tool use (unlike Anthropic's tool_choice="none", which
+// doesn't).
+func translateGeminiToolChoice(choice any) any {
+	switch choice {
+	case "auto":
+		return map[string]any{"functionCallingConfig": map[string]any{"mode": "AUTO"}}
+	case "required":
+		return map[string]any{"functionCallingConfig": map[string]any{"mode": "ANY"}}
+	case "none":
+		return map[string]any{"functionCallingConfig": map[string]any{"mode": "NONE"}}
+	}
+	if c, ok := choice.(map[string]any); ok && c["type"] == "function" {
+		if fn, ok := c["function"].(map[string]any); ok {
+			if name, ok := fn["name"]; ok {
+				return map[string]any{
+					"functionCallingConfig": map[string]any{
+						"mode":                 "ANY",
+						"allowedFunctionNames": []any{name},
+					},
+				}
+			}
+		}
+	}
+	return choice
+}
+
+// buildGeminiParams shapes params for Gemini's generateContent API: it has no
+// "messages" field at all, only "contents" (role "model" instead of
+// "assistant", each turn's text wrapped in a "parts" array), and rejects
+// unrecognized top-level fields — so "temperature"/"max_tokens", which every
+// other provider accepts at the top level, must be nested under
+// "generationConfig" instead. extra is consumed in full here (rather than by
+// a caller-side merge loop) specifically so temperature/max_tokens never also
+// end up re-added as invalid top-level keys.
+func buildGeminiParams(messages []Message, extra map[string]any) map[string]any {
+	contents := make([]map[string]any, 0, len(messages))
+	for _, m := range messages {
+		role := "user"
+		if m.Role == "assistant" {
+			role = "model"
+		}
+		contents = append(contents, map[string]any{
+			"role":  role,
+			"parts": []map[string]any{{"text": m.Content}},
+		})
+	}
+
+	params := map[string]any{"contents": contents}
+	generationConfig := map[string]any{}
+	for k, v := range extra {
+		switch k {
+		case "temperature":
+			generationConfig["temperature"] = v
+		case "max_tokens":
+			generationConfig["maxOutputTokens"] = v
+		default:
+			params[k] = v
+		}
+	}
+	if len(generationConfig) > 0 {
+		params["generationConfig"] = generationConfig
+	}
+	if tools, ok := params["tools"]; ok {
+		params["tools"] = translateGeminiTools(tools)
+	}
+	if choice, ok := params["tool_choice"]; ok {
+		delete(params, "tool_choice")
+		params["toolConfig"] = translateGeminiToolChoice(choice)
+	}
+	return params
+}
+
+// stripUnsupportedSchemaFields recursively removes JSON Schema fields Gemini's
+// API rejects (e.g. additionalProperties, strict).
+func stripUnsupportedSchemaFields(schema any) any {
+	switch v := schema.(type) {
+	case map[string]any:
+		cleaned := make(map[string]any, len(v))
+		for k, val := range v {
+			if k == "additionalProperties" || k == "strict" {
+				continue
+			}
+			cleaned[k] = stripUnsupportedSchemaFields(val)
+		}
+		return cleaned
+	case []any:
+		cleaned := make([]any, len(v))
+		for i, val := range v {
+			cleaned[i] = stripUnsupportedSchemaFields(val)
+		}
+		return cleaned
+	default:
+		return schema
+	}
+}
+
+// translateGeminiTools converts OpenAI-shaped function tools into Gemini's
+// functionDeclarations shape. Native Gemini tool blocks (already containing
+// "functionDeclarations") pass through unchanged, so callers who already
+// speak Gemini's format directly aren't double-converted.
+func translateGeminiTools(tools any) any {
+	list, ok := tools.([]any)
+	if !ok {
+		return tools
+	}
+
+	var declarations []map[string]any
+	passthrough := make([]any, 0, len(list))
+
+	for _, tool := range list {
+		t, ok := tool.(map[string]any)
+		if !ok {
+			passthrough = append(passthrough, tool)
+			continue
+		}
+		if _, isNative := t["functionDeclarations"]; isNative {
+			passthrough = append(passthrough, tool)
+			continue
+		}
+		fn, ok := t["function"].(map[string]any)
+		if t["type"] != "function" || !ok {
+			passthrough = append(passthrough, tool)
+			continue
+		}
+		declaration := map[string]any{"name": fn["name"]}
+		if desc, ok := fn["description"]; ok {
+			declaration["description"] = desc
+		}
+		if params, ok := fn["parameters"]; ok {
+			declaration["parameters"] = stripUnsupportedSchemaFields(params)
+		}
+		declarations = append(declarations, declaration)
+	}
+
+	result := passthrough
+	if len(declarations) > 0 {
+		result = append(result, map[string]any{"functionDeclarations": declarations})
+	}
+	return result
 }
 
 // parseExecuteResponse decodes a gateway response body into ExecuteResponse or an error.
@@ -402,6 +633,7 @@ func parseExecuteResponse(statusCode int, body []byte) (*ExecuteResponse, error)
 	}
 
 	resp.Content = extractContent(raw)
+	resp.ToolCalls = extractToolCalls(raw)
 
 	if mRaw, ok := raw["metering"]; ok {
 		mBytes, err := json.Marshal(mRaw)
@@ -435,12 +667,62 @@ func extractContent(raw map[string]any) string {
 		return ""
 	}
 
-	// Anthropic: content[0].text
+	// Anthropic: content[] is an array of blocks (text, tool_use, thinking, ...);
+	// concatenate every text block rather than reading only the first, since a
+	// single response can carry multiple text blocks (e.g. interleaved thinking).
 	if contents, ok := body["content"].([]any); ok && len(contents) > 0 {
-		if block, ok := contents[0].(map[string]any); ok {
-			if text, ok := block["text"].(string); ok {
-				return text
+		var text strings.Builder
+		found := false
+		for _, c := range contents {
+			block, ok := c.(map[string]any)
+			if !ok || block["type"] != "text" {
+				continue
 			}
+			if t, ok := block["text"].(string); ok {
+				text.WriteString(t)
+				found = true
+			}
+		}
+		if found {
+			return text.String()
+		}
+	}
+
+	// Gemini: candidates[0].content.parts[].text, concatenated.
+	if candidates, ok := body["candidates"].([]any); ok && len(candidates) > 0 {
+		if candidate, ok := candidates[0].(map[string]any); ok {
+			if content, ok := candidate["content"].(map[string]any); ok {
+				if parts, ok := content["parts"].([]any); ok {
+					var text strings.Builder
+					for _, p := range parts {
+						if part, ok := p.(map[string]any); ok {
+							if t, ok := part["text"].(string); ok {
+								text.WriteString(t)
+							}
+						}
+					}
+					return text.String()
+				}
+			}
+		}
+	}
+
+	// Cohere: message.content[] is an array of blocks (like Anthropic), not
+	// a plain string like OpenAI, and there is no top-level "choices" array
+	// at all. Fixture-verified against mvgc's own captured response
+	// (internal/connectors/cohere/testdata/chat_plain.json); the connector
+	// is pure passthrough, so this is exactly what callers receive.
+	if message, ok := body["message"].(map[string]any); ok {
+		if contents, ok := message["content"].([]any); ok && len(contents) > 0 {
+			var text strings.Builder
+			for _, c := range contents {
+				if block, ok := c.(map[string]any); ok && block["type"] == "text" {
+					if t, ok := block["text"].(string); ok {
+						text.WriteString(t)
+					}
+				}
+			}
+			return text.String()
 		}
 	}
 
@@ -456,6 +738,121 @@ func extractContent(raw map[string]any) string {
 	}
 
 	return ""
+}
+
+// extractToolCalls pulls normalized tool/function calls out of a gateway
+// response map. Mirrors extractContent's shape-detection and fallback path.
+func extractToolCalls(raw map[string]any) []ToolCall {
+	var body map[string]any
+	if resultObj, ok := raw["result"].(map[string]any); ok {
+		body, _ = resultObj["body"].(map[string]any)
+	}
+	if body == nil {
+		body, _ = raw["provider_response"].(map[string]any)
+	}
+	if body == nil {
+		return nil
+	}
+
+	// Anthropic: content[] blocks with type "tool_use".
+	if contents, ok := body["content"].([]any); ok && len(contents) > 0 {
+		var calls []ToolCall
+		for _, c := range contents {
+			block, ok := c.(map[string]any)
+			if !ok || block["type"] != "tool_use" {
+				continue
+			}
+			id, _ := block["id"].(string)
+			name, _ := block["name"].(string)
+			argsBytes, _ := json.Marshal(block["input"])
+			calls = append(calls, ToolCall{ID: id, Name: name, Arguments: string(argsBytes)})
+		}
+		if calls != nil {
+			return calls
+		}
+	}
+
+	// Gemini: candidates[0].content.parts[] with a "functionCall" key.
+	if candidates, ok := body["candidates"].([]any); ok && len(candidates) > 0 {
+		if candidate, ok := candidates[0].(map[string]any); ok {
+			if content, ok := candidate["content"].(map[string]any); ok {
+				if parts, ok := content["parts"].([]any); ok {
+					var calls []ToolCall
+					for _, p := range parts {
+						part, ok := p.(map[string]any)
+						if !ok {
+							continue
+						}
+						fc, ok := part["functionCall"].(map[string]any)
+						if !ok {
+							continue
+						}
+						id, _ := fc["id"].(string)
+						if id == "" {
+							id = "call_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+						}
+						name, _ := fc["name"].(string)
+						argsBytes, _ := json.Marshal(fc["args"])
+						calls = append(calls, ToolCall{ID: id, Name: name, Arguments: string(argsBytes)})
+					}
+					return calls
+				}
+			}
+		}
+	}
+
+	// Cohere: message.tool_calls[], same per-item shape as OpenAI
+	// ({id, type:"function", function:{name,arguments}}) but living at the
+	// top-level "message" rather than "choices[0].message". NOT fixture-
+	// verified (no live Cohere credential was available to capture a real
+	// tool-calling response) — based on Cohere's documented v2 API. See
+	// axemere-sdks#11 Group C.
+	if message, ok := body["message"].(map[string]any); ok {
+		if rawCalls, ok := message["tool_calls"].([]any); ok {
+			var calls []ToolCall
+			for _, rc := range rawCalls {
+				c, ok := rc.(map[string]any)
+				if !ok {
+					continue
+				}
+				id, _ := c["id"].(string)
+				var name, arguments string
+				if fn, ok := c["function"].(map[string]any); ok {
+					name, _ = fn["name"].(string)
+					arguments, _ = fn["arguments"].(string)
+				}
+				calls = append(calls, ToolCall{ID: id, Name: name, Arguments: arguments})
+			}
+			return calls
+		}
+	}
+
+	// OpenAI: choices[0].message.tool_calls
+	if choices, ok := body["choices"].([]any); ok && len(choices) > 0 {
+		if choice, ok := choices[0].(map[string]any); ok {
+			if msg, ok := choice["message"].(map[string]any); ok {
+				if rawCalls, ok := msg["tool_calls"].([]any); ok {
+					var calls []ToolCall
+					for _, rc := range rawCalls {
+						c, ok := rc.(map[string]any)
+						if !ok {
+							continue
+						}
+						id, _ := c["id"].(string)
+						var name, arguments string
+						if fn, ok := c["function"].(map[string]any); ok {
+							name, _ = fn["name"].(string)
+							arguments, _ = fn["arguments"].(string)
+						}
+						calls = append(calls, ToolCall{ID: id, Name: name, Arguments: arguments})
+					}
+					return calls
+				}
+			}
+		}
+	}
+
+	return nil
 }
 
 // extractErrorMessage pulls a human-readable message out of a provider error

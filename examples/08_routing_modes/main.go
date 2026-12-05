@@ -106,6 +106,9 @@ func demoExplicitTargetHost(ctx context.Context, cfg *gateway.Config, httpClient
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-MVGC-Target-Host", targetHost)
+	if cfg.GatewayToken != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.GatewayToken)
+	}
 	if cfg.WorkloadID != "" {
 		req.Header.Set("X-MVGC-Workload-ID", cfg.WorkloadID)
 	}
@@ -152,7 +155,10 @@ func demoAzure(ctx context.Context, cfg *gateway.Config, httpClient *http.Client
 	fmt.Printf("X-MVGC-Target-Host: %s\n", azureEndpoint)
 
 	// Azure OpenAI API path format: /openai/deployments/{deployment}/chat/completions
-	azurePath := fmt.Sprintf("/openai/deployments/%s/chat/completions?api-version=2024-02-01", deployment)
+	// api-version matches gateway.PROVIDER_ROUTES' azure_openai path so this
+	// example can't drift out of sync with the SDK's own azure_openai path the
+	// way it previously did (a stale hardcoded api-version caused every run to 404).
+	azurePath := fmt.Sprintf("/openai/deployments/%s/chat/completions?api-version=2024-12-01-preview", deployment)
 	endpoint := strings.TrimRight(cfg.GatewayURL, "/") + azurePath
 	fmt.Printf("POST %s\n", endpoint)
 
@@ -165,6 +171,9 @@ func demoAzure(ctx context.Context, cfg *gateway.Config, httpClient *http.Client
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-MVGC-Target-Host", azureEndpoint)
+	if cfg.GatewayToken != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.GatewayToken)
+	}
 	if cfg.WorkloadID != "" {
 		req.Header.Set("X-MVGC-Workload-ID", cfg.WorkloadID)
 	}

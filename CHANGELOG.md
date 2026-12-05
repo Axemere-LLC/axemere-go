@@ -7,6 +7,27 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- One consistent way to use tool/function calling with every provider — OpenAI, Anthropic,
+  Gemini, Bedrock, Vertex, and Cohere all return the same normalized `ToolCalls` list, so you
+  write your integration once instead of per provider.
+- Write your tool definitions once, in the standard OpenAI format, and use them with Anthropic
+  and Gemini too — no more hand-converting schemas per provider.
+
+### Fixed
+- Azure OpenAI, Gemini, and Cohere requests all work correctly again.
+- Fixed a Gemini error when combining tool calling with `tool_choice`.
+- Anthropic responses with multiple content blocks (e.g. extended thinking) no longer silently
+  drop part of the reply.
+
+### Known Issues
+- Cohere tool calling isn't available yet in explicit mode — this depends on an upstream gateway
+  fix and will land in a future release. Plain-text Cohere requests are unaffected.
+
+---
+
+## [0.2.0] - 2026-08-12
+
 ### Fixed
 - Requests to `minimax` no longer fail — its upstream host and path were incorrect (`api.minimax.chat` + legacy native path → `api.minimax.io` + `/v1/chat/completions`).
 - `anthropic` requests no longer silently return empty content and zero metering — `max_tokens` is now sent automatically (Anthropic rejects requests that omit it), and `system`-role messages are moved out of `messages` into Anthropic's separate `system` field. Upstream provider errors (e.g. a rejected request) are now surfaced as a `GatewayError` instead of reading as an empty success.
@@ -43,6 +64,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ### Fixed
 - `gateway`: `Execute()` now correctly extracts response content and model from `result.body` (the gateway's standard response shape) instead of a `provider_response` top-level field that the gateway does not emit.
 
-[Unreleased]: https://github.com/Axemere-LLC/axemere-go/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/Axemere-LLC/axemere-go/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Axemere-LLC/axemere-go/compare/v0.1.7...v0.2.0
 [0.1.7]: https://github.com/Axemere-LLC/axemere-go/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/Axemere-LLC/axemere-go/releases/tag/v0.1.6

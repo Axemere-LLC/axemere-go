@@ -1,18 +1,14 @@
 #!/usr/bin/env bash
 # run_all.sh — run all Go SDK examples against a local gateway.
 #
-# Usage:
-#   ./examples/run_all.sh              # run all examples
-#   ./examples/run_all.sh --skip 3,5   # skip examples 03 and 05
-#   ./examples/run_all.sh --only 1,2   # run only examples 01 and 02
-#
-# Must be run from the sdk/go/ directory:
-#   cd sdk/go && ./examples/run_all.sh
+# Usage (run from this examples/ directory, where .env lives):
+#   ./run_all.sh              # run all examples
+#   ./run_all.sh --skip 3,5   # skip examples 03 and 05
+#   ./run_all.sh --only 1,2   # run only examples 01 and 02
 
 set -euo pipefail
 
 EXAMPLES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SDK_DIR="$(dirname "$EXAMPLES_DIR")"
 
 SKIP_LIST=""
 ONLY_LIST=""
@@ -71,7 +67,7 @@ for dir in "${EXAMPLE_DIRS[@]}"; do
 
     # Capture output; only print on failure.
     output_file="$(mktemp)"
-    if ( cd "$SDK_DIR" && go run "./examples/$name/" ) >"$output_file" 2>&1; then
+    if ( cd "$EXAMPLES_DIR" && go run "./$name/" ) >"$output_file" 2>&1; then
         echo "PASS  $name"
         (( PASS++ )) || true
     else

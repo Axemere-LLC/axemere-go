@@ -32,7 +32,7 @@ type QuotaExceededError struct {
 	RetryAfter int
 }
 
-func (e *QuotaExceededError) Error() string { return e.GatewayError.Message }
+func (e *QuotaExceededError) Error() string { return e.Message }
 
 // GatewayTimeoutError is returned when the connector execution times out.
 type GatewayTimeoutError struct{}

@@ -47,6 +47,16 @@ type ExecuteRequest struct {
 	Params          map[string]any // extra provider parameters merged into action.params
 }
 
+// ToolCall is a single tool/function call requested by the model, normalized
+// across providers. Arguments is always a JSON-encoded string (matching
+// OpenAI's own function.arguments convention), regardless of the source
+// provider's native shape.
+type ToolCall struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
 // ExecuteResponse is the parsed gateway response for a non-streaming request.
 type ExecuteResponse struct {
 	Content          string         `json:"content"`
@@ -56,6 +66,7 @@ type ExecuteResponse struct {
 	Model            string         `json:"model"`
 	RecordHash       string         `json:"record_hash"`
 	ProviderResponse map[string]any `json:"provider_response,omitempty"`
+	ToolCalls        []ToolCall     `json:"tool_calls,omitempty"`
 }
 
 // StreamChunk is one token delta delivered over a streaming response.

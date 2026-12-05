@@ -122,6 +122,13 @@ func TestExecute_TargetHostOverride(t *testing.T) {
 		if action["target_host"] != "my-resource.openai.azure.com" {
 			t.Errorf("target_host = %v, want my-resource.openai.azure.com", action["target_host"])
 		}
+		// Azure's connector does no path rewriting at all (just host+TargetPath
+		// concatenated verbatim) — the deployment name and api-version must
+		// already be correct in the resolved path, or every call 404s.
+		wantPath := "/openai/deployments/gpt-4o/chat/completions?api-version=2024-12-01-preview"
+		if action["target_path"] != wantPath {
+			t.Errorf("target_path = %v, want %v", action["target_path"], wantPath)
+		}
 	})
 
 	t.Run("TargetHost overrides the registry default for a provider that already has one", func(t *testing.T) {
