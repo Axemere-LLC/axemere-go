@@ -17,7 +17,7 @@ import (
 
 	"google.golang.org/genai"
 
-	"github.com/Axemere-LLC/axemere-go/gateway"
+	"github.com/Axemere-LLC/axemere-go/v2/gateway"
 )
 
 const model = "gemini-3.8-flash"

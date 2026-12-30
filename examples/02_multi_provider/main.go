@@ -11,7 +11,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/Axemere-LLC/axemere-go/gateway"
+	"github.com/Axemere-LLC/axemere-go/v2/gateway"
 )
 
 const question = "In one sentence, what is the capital of France?"

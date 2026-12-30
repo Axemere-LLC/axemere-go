@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Axemere-LLC/axemere-go/gateway"
+	"github.com/Axemere-LLC/axemere-go/v2/gateway"
 )
 
 const (

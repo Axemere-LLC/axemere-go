@@ -3,7 +3,7 @@ module github.com/Axemere-LLC/axemere-go/examples
 go 1.25.0
 
 require (
-	github.com/Axemere-LLC/axemere-go v0.0.0
+	github.com/Axemere-LLC/axemere-go/v2 v2.0.0
 	github.com/anthropics/anthropic-sdk-go v1.51.1
 	github.com/google/uuid v1.6.0
 	github.com/openai/openai-go v1.12.0
@@ -41,4 +41,4 @@ require (
 )
 
 // The examples build against the local SDK in the parent directory.
-replace github.com/Axemere-LLC/axemere-go => ../
+replace github.com/Axemere-LLC/axemere-go/v2 => ../

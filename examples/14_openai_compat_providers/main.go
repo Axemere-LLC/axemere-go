@@ -20,7 +20,7 @@ import (
 	openai "github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 
-	"github.com/Axemere-LLC/axemere-go/gateway"
+	"github.com/Axemere-LLC/axemere-go/v2/gateway"
 )
 
 // stripAuthTransport removes the SDK-set Authorization header before the

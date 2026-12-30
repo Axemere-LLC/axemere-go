@@ -21,7 +21,7 @@ The [Axemere AI Gateway](https://axemere.ai) sits between your application and A
 ## Install
 
 ```bash
-go get github.com/Axemere-LLC/axemere-go/gateway
+go get github.com/Axemere-LLC/axemere-go/v2/gateway
 ```
 
 ## Quick start
@@ -34,7 +34,7 @@ import (
     "fmt"
     "log"
 
-    "github.com/Axemere-LLC/axemere-go/gateway"
+    "github.com/Axemere-LLC/axemere-go/v2/gateway"
 )
 
 func main() {

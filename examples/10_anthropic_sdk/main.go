@@ -14,7 +14,7 @@ import (
 	anthropic "github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 
-	"github.com/Axemere-LLC/axemere-go/gateway"
+	"github.com/Axemere-LLC/axemere-go/v2/gateway"
 )
 
 func extractText(blocks []anthropic.ContentBlockUnion) string {

@@ -10,6 +10,11 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ### Changed
 - Version synchronized with the Python and Node SDKs at `v2.0.0` — all three support identical
   functionality, and version numbers will be kept in sync going forward.
+- **BREAKING:** the import path changes to `github.com/Axemere-LLC/axemere-go/v2/gateway` (was
+  `github.com/Axemere-LLC/axemere-go/gateway`). Required by Go's own semantic import versioning
+  the moment a module reaches a major version ≥ 2 — not a stylistic choice. Existing code pinned
+  to v0.x/v1.x keeps resolving exactly as before and needs no change; only upgrading to v2.0.0
+  requires updating the import.
 
 ### Fixed
 - `vertex`'s host was the regional `us-central1-aiplatform.googleapis.com`, which the gateway

@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Axemere-LLC/axemere-go/gateway"
+	"github.com/Axemere-LLC/axemere-go/v2/gateway"
 )
 
 func TestNewConfig_Defaults(t *testing.T) {

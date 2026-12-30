@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Axemere-LLC/axemere-go/gateway"
+	"github.com/Axemere-LLC/axemere-go/v2/gateway"
 )
 
 // makeClient creates a Client pointed at the given server URL.

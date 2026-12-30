@@ -6,7 +6,7 @@ package gateway_test
 // automatically when AXEMERE_GATEWAY_TOKEN is not set. To run them:
 //
 //	source tests/.env
-//	go test github.com/Axemere-LLC/axemere-go/gateway -run Live -v
+//	go test github.com/Axemere-LLC/axemere-go/v2/gateway -run Live -v
 //
 // The gateway URL defaults to https://us.gw.axemere.ai unless
 // AXEMERE_GATEWAY_URL is set.
@@ -23,7 +23,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Axemere-LLC/axemere-go/gateway"
+	"github.com/Axemere-LLC/axemere-go/v2/gateway"
 )
 
 const liveProvider = "anthropic"

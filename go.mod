@@ -1,4 +1,4 @@
-module github.com/Axemere-LLC/axemere-go
+module github.com/Axemere-LLC/axemere-go/v2
 
 go 1.24
 
