@@ -57,6 +57,16 @@ type ToolCall struct {
 	Arguments string `json:"arguments"`
 }
 
+// LabelsDropped describes attribution labels the gateway dropped from this
+// request, parsed from the X-MVGC-Labels-Dropped response header. It is nil
+// when the gateway dropped nothing. Keys lists up to 10 of the dropped label
+// keys; it never includes label values.
+type LabelsDropped struct {
+	Count   int      `json:"count"`
+	Reasons []string `json:"reasons"`
+	Keys    []string `json:"keys"`
+}
+
 // ExecuteResponse is the parsed gateway response for a non-streaming request.
 type ExecuteResponse struct {
 	Content          string         `json:"content"`
@@ -67,17 +77,19 @@ type ExecuteResponse struct {
 	RecordHash       string         `json:"record_hash"`
 	ProviderResponse map[string]any `json:"provider_response,omitempty"`
 	ToolCalls        []ToolCall     `json:"tool_calls,omitempty"`
+	LabelsDropped    *LabelsDropped `json:"labels_dropped,omitempty"`
 }
 
 // StreamChunk is one token delta delivered over a streaming response.
-// IsFinal is true on the last chunk; RecordID and Metering are populated only then.
-// Err is non-nil when the stream terminates with an error.
+// IsFinal is true on the last chunk; RecordID, Metering, and LabelsDropped
+// are populated only then. Err is non-nil when the stream terminates with an error.
 type StreamChunk struct {
-	Content  string
-	IsFinal  bool
-	RecordID string
-	Metering *Metering
-	Err      error
+	Content       string
+	IsFinal       bool
+	RecordID      string
+	Metering      *Metering
+	LabelsDropped *LabelsDropped
+	Err           error
 }
 
 // actionRequest is the wire body for POST /v1/actions:execute.

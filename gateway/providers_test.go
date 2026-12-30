@@ -41,10 +41,12 @@ func TestProviderRoutes(t *testing.T) {
 		{"upstage", "solar-1-mini", "api.upstage.ai", "/v1/chat/completions"},
 		{"fireworks", "accounts/fireworks/models/llama", "api.fireworks.ai", "/inference/v1/chat/completions"},
 		{"qwen", "qwen-max", "dashscope-intl.aliyuncs.com", "/v1/chat/completions"},
-		{"bytedance", "doubao-pro", "ark.cn-beijing.volces.com", "/api/v3/chat/completions"},
 		{"stepfun", "step-1", "api.stepfun.com", "/v1/chat/completions"},
 		{"bedrock", "anthropic.claude-3", "bedrock-runtime.us-east-1.amazonaws.com", ""},
-		{"vertex", "gemini-1.5-pro", "us-central1-aiplatform.googleapis.com", ""},
+		{"vertex", "gemini-1.5-pro", "aiplatform.googleapis.com", ""},
+		// custom (axemere-sdks#41): real destination resolved server-side
+		// from the credential, like bedrock/vertex — needs no TargetHost.
+		{"custom", "whatever-the-byoc-endpoint-calls-it", "custom.proxy.mvgc.internal", ""},
 	}
 
 	for _, tc := range tests {

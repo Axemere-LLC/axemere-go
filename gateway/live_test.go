@@ -13,8 +13,13 @@ package gateway_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -187,6 +192,155 @@ func TestLive_Streaming(t *testing.T) {
 	}
 	if finalChunk.Metering == nil {
 		t.Error("expected metering data on final streaming chunk")
+	}
+}
+
+// Live coverage for LabelsDropped (X-MVGC-Labels-Dropped), both ingress
+// paths. over_cap is used as the canary for "the gateway dropped something
+// and reported it correctly" — the gateway applies the identical
+// cap/validation/reporting rule to invalid keys/values, which the
+// table-driven unit tests already cover exhaustively; a second paid live
+// case here would duplicate that signal without adding confidence.
+
+func TestLive_LabelsDropped_NormalCallHasNoDrop(t *testing.T) {
+	token := skipIfNoToken(t)
+	c := makeLiveClient(t, token)
+
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Provider: liveProvider,
+		Model:    liveModel,
+		Messages: []gateway.Message{{Role: "user", Content: "Reply with the single word: pong"}},
+		Labels:   map[string]string{"env": "sdk-live-test"},
+		Params:   map[string]any{"max_tokens": 10},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if resp.Content == "" {
+		t.Error("expected non-empty content")
+	}
+	if resp.LabelsDropped != nil {
+		t.Errorf("want nil LabelsDropped for a normal label set, got %+v", resp.LabelsDropped)
+	}
+}
+
+func TestLive_LabelsDropped_OverCap(t *testing.T) {
+	token := skipIfNoToken(t)
+	c := makeLiveClient(t, token)
+
+	labels := make(map[string]string, 101)
+	for i := range 101 {
+		labels[fmt.Sprintf("label_%d", i)] = fmt.Sprintf("v%d", i)
+	}
+
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Provider: liveProvider,
+		Model:    liveModel,
+		Messages: []gateway.Message{{Role: "user", Content: "Reply with the single word: pong"}},
+		Labels:   labels,
+		Params:   map[string]any{"max_tokens": 10},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if resp.Content == "" {
+		t.Error("expected the call to still succeed when labels are dropped")
+	}
+	if resp.LabelsDropped == nil {
+		t.Fatal("want non-nil LabelsDropped")
+	}
+	if resp.LabelsDropped.Count != 1 {
+		t.Errorf("want Count=1, got %d", resp.LabelsDropped.Count)
+	}
+	if !slices.Equal(resp.LabelsDropped.Reasons, []string{"over_cap"}) {
+		t.Errorf("want Reasons=[over_cap], got %v", resp.LabelsDropped.Reasons)
+	}
+}
+
+func TestLive_LabelsDropped_OverCap_Streaming(t *testing.T) {
+	token := skipIfNoToken(t)
+	c := makeLiveClient(t, token)
+
+	labels := make(map[string]string, 101)
+	for i := range 101 {
+		labels[fmt.Sprintf("label_%d", i)] = fmt.Sprintf("v%d", i)
+	}
+
+	ch, err := c.Stream(context.Background(), gateway.ExecuteRequest{
+		Provider: liveProvider,
+		Model:    liveModel,
+		Messages: []gateway.Message{{Role: "user", Content: "Reply with the single word: pong"}},
+		Labels:   labels,
+		Params:   map[string]any{"max_tokens": 10},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+
+	var finalChunk *gateway.StreamChunk
+	for chunk := range ch {
+		if chunk.Err != nil {
+			t.Fatalf("stream error: %v", chunk.Err)
+		}
+		if chunk.IsFinal {
+			c := chunk
+			finalChunk = &c
+		} else if chunk.LabelsDropped != nil {
+			t.Errorf("want nil LabelsDropped on non-final chunk, got %+v", chunk.LabelsDropped)
+		}
+	}
+	if finalChunk == nil {
+		t.Fatal("expected a final chunk")
+	}
+	if finalChunk.LabelsDropped == nil || !slices.Equal(finalChunk.LabelsDropped.Reasons, []string{"over_cap"}) {
+		t.Errorf("want final chunk LabelsDropped.Reasons=[over_cap], got %+v", finalChunk.LabelsDropped)
+	}
+}
+
+// TestLive_LabelsDropped_ProxyMode_MalformedHeader exercises proxy mode (the
+// header-based X-MVGC-Target-Host routing the Python/Node wrapper packages
+// use) via raw net/http — Go has no wrapper packages and no SDK code path
+// that builds this header at all, so this validates the gateway's behavior
+// directly rather than any Go SDK logic.
+func TestLive_LabelsDropped_ProxyMode_MalformedHeader(t *testing.T) {
+	token := skipIfNoToken(t)
+
+	body := strings.NewReader(`{"model":"` + liveModel + `","max_tokens":10,"messages":[{"role":"user","content":"Reply with the single word: pong"}]}`)
+	req, err := http.NewRequest(http.MethodPost, liveGatewayURL()+"/v1/messages", body)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-MVGC-Target-Host", "api.anthropic.com")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set("x-api-key", "axemere-proxy-managed")
+	req.Header.Set("X-MVGC-Labels", "{not-valid-json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if got := resp.Header.Get("X-MVGC-Labels-Dropped"); got != "0; reasons=malformed_header" {
+		t.Errorf("want X-MVGC-Labels-Dropped=%q, got %q", "0; reasons=malformed_header", got)
+	}
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	var parsed struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		t.Fatalf("unmarshal response: %v (body=%s)", err, respBody)
+	}
+	if len(parsed.Content) == 0 || parsed.Content[0].Text == "" {
+		t.Error("expected non-empty content")
 	}
 }
 

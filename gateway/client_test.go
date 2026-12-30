@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -139,6 +140,89 @@ func TestExecute_Success_OpenAIStyle(t *testing.T) {
 	}
 	if resp.Metering.TokensOut != 20 {
 		t.Errorf("want TokensOut=20, got %d", resp.Metering.TokensOut)
+	}
+}
+
+func TestExecute_LabelsDropped(t *testing.T) {
+	tests := []struct {
+		name       string
+		header     string // empty means no header is set at all
+		wantNil    bool
+		wantCount  int
+		wantReason []string
+		wantKeys   []string
+	}{
+		{
+			name:    "no header means nothing dropped",
+			header:  "",
+			wantNil: true,
+		},
+		{
+			name:       "well-formed header",
+			header:     "3; reasons=over_cap,invalid; keys=foo,bar,baz",
+			wantCount:  3,
+			wantReason: []string{"over_cap", "invalid"},
+			wantKeys:   []string{"foo", "bar", "baz"},
+		},
+		{
+			name:      "count only, no reasons or keys segments",
+			header:    "5",
+			wantCount: 5,
+		},
+		{
+			name:       "unparseable count defaults to zero but reasons/keys still parse",
+			header:     "notanumber; reasons=invalid; keys=foo",
+			wantCount:  0,
+			wantReason: []string{"invalid"},
+			wantKeys:   []string{"foo"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.header != "" {
+					w.Header().Set("X-MVGC-Labels-Dropped", tt.header)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"record_id": "rec_labels",
+					"provider":  "openai",
+					"model":     "gpt-4o",
+				})
+			}))
+			defer srv.Close()
+
+			c := makeClient(t, srv.URL)
+			resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+				Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+				Provider: "openai",
+				Model:    "gpt-4o",
+			})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			if tt.wantNil {
+				if resp.LabelsDropped != nil {
+					t.Fatalf("want nil LabelsDropped, got %+v", resp.LabelsDropped)
+				}
+				return
+			}
+
+			if resp.LabelsDropped == nil {
+				t.Fatal("want non-nil LabelsDropped, got nil")
+			}
+			if resp.LabelsDropped.Count != tt.wantCount {
+				t.Errorf("want Count=%d, got %d", tt.wantCount, resp.LabelsDropped.Count)
+			}
+			if !slices.Equal(resp.LabelsDropped.Reasons, tt.wantReason) {
+				t.Errorf("want Reasons=%v, got %v", tt.wantReason, resp.LabelsDropped.Reasons)
+			}
+			if !slices.Equal(resp.LabelsDropped.Keys, tt.wantKeys) {
+				t.Errorf("want Keys=%v, got %v", tt.wantKeys, resp.LabelsDropped.Keys)
+			}
+		})
 	}
 }
 
@@ -1339,6 +1423,48 @@ func TestExecute_QuotaExceeded(t *testing.T) {
 	if qErr.RetryAfter != 60 {
 		t.Errorf("want RetryAfter=60, got %d", qErr.RetryAfter)
 	}
+	if qErr.Code != "" {
+		t.Errorf("want empty Code when the gateway omits one, got %q", qErr.Code)
+	}
+}
+
+func TestExecute_QuotaExceeded_Code(t *testing.T) {
+	// mvgc#815 follow-up (axemere-sdks#37): "code" distinguishes a
+	// subscription-state denial from an actual usage-based rate limit.
+	// Exact shape confirmed live against dev gateway/v0.79.111.
+	for _, code := range []string{"no_subscription", "rate_limited"} {
+		t.Run(code, func(t *testing.T) {
+			response := map[string]any{
+				"error":       "quota_exceeded",
+				"source":      "axemere",
+				"org_id":      "org_x",
+				"message":     "Axemere quota for organization org_x: ...",
+				"upgrade_url": "https://up",
+				"code":        code,
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(response)
+			}))
+			defer srv.Close()
+
+			c := makeClient(t, srv.URL)
+			_, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+				Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+				Provider: "openai",
+				Model:    "gpt-4o",
+			})
+			var qErr *gateway.QuotaExceededError
+			if !errors.As(err, &qErr) {
+				t.Fatalf("want *QuotaExceededError, got %T: %v", err, err)
+			}
+			if qErr.Code != code {
+				t.Errorf("want Code=%q, got %q", code, qErr.Code)
+			}
+		})
+	}
 }
 
 func TestExecute_GatewayTimeout(t *testing.T) {
@@ -1497,6 +1623,59 @@ func TestStream_BasicSSE(t *testing.T) {
 	}
 	if finalChunk.Metering.TokensIn != 5 {
 		t.Errorf("want TokensIn=5, got %d", finalChunk.Metering.TokensIn)
+	}
+}
+
+func TestStream_LabelsDropped_OnlyOnFinalChunk(t *testing.T) {
+	sseBody := "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-MVGC-Labels-Dropped", "2; reasons=over_cap; keys=foo,bar")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, sseBody)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	ch, err := c.Stream(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "openai",
+		Model:    "gpt-4o",
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+
+	var finalChunk *gateway.StreamChunk
+	for chunk := range ch {
+		if chunk.Err != nil {
+			t.Fatalf("stream error: %v", chunk.Err)
+		}
+		if chunk.IsFinal {
+			c := chunk
+			finalChunk = &c
+			continue
+		}
+		if chunk.LabelsDropped != nil {
+			t.Errorf("want nil LabelsDropped on non-final chunk, got %+v", chunk.LabelsDropped)
+		}
+	}
+
+	if finalChunk == nil {
+		t.Fatal("expected final chunk")
+	}
+	if finalChunk.LabelsDropped == nil {
+		t.Fatal("want non-nil LabelsDropped on final chunk")
+	}
+	if finalChunk.LabelsDropped.Count != 2 {
+		t.Errorf("want Count=2, got %d", finalChunk.LabelsDropped.Count)
+	}
+	if !slices.Equal(finalChunk.LabelsDropped.Reasons, []string{"over_cap"}) {
+		t.Errorf("want Reasons=[over_cap], got %v", finalChunk.LabelsDropped.Reasons)
+	}
+	if !slices.Equal(finalChunk.LabelsDropped.Keys, []string{"foo", "bar"}) {
+		t.Errorf("want Keys=[foo bar], got %v", finalChunk.LabelsDropped.Keys)
 	}
 }
 

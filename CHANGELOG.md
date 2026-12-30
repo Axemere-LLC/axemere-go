@@ -7,6 +7,33 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Version synchronized with the Python and Node SDKs at `v2.0.0` — all three support identical
+  functionality, and version numbers will be kept in sync going forward.
+
+### Fixed
+- `vertex`'s host was the regional `us-central1-aiplatform.googleapis.com`, which the gateway
+  removed from its own registry (404s for every Gemini generation) — now the correct
+  `aiplatform.googleapis.com`.
+
+### Removed
+- `bytedance` was never actually added to the gateway's provider registry — every call to it was
+  routing to a provider the gateway doesn't recognize. Removed from the provider table.
+
+### Added
+- `ExecuteResponse.LabelsDropped` and the final `StreamChunk.LabelsDropped` now report when the
+  gateway drops attribution labels (over the per-call cap, or invalid), with a warning logged via
+  `log/slog`.
+- `custom` provider support (BYOC/catalog routing) — needs no `TargetHost`, matching
+  `bedrock`/`vertex`; the real destination is resolved server-side from the credential.
+- `QuotaExceededError.Code` — `"no_subscription"` (the organization has no active subscription,
+  or a trial ran out of capacity) or `"rate_limited"` (an actual usage-based limit), when the
+  gateway sends one.
+
+---
+
+## [0.3.1] - 2026-12-05
+
 ### Fixed
 - Cohere now fully supports tool calling — the upstream gateway fix landed, closing the gap called
   out in the 0.3.0 Known Issues.
@@ -72,7 +99,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ### Fixed
 - `gateway`: `Execute()` now correctly extracts response content and model from `result.body` (the gateway's standard response shape) instead of a `provider_response` top-level field that the gateway does not emit.
 
-[Unreleased]: https://github.com/Axemere-LLC/axemere-go/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Axemere-LLC/axemere-go/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/Axemere-LLC/axemere-go/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Axemere-LLC/axemere-go/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Axemere-LLC/axemere-go/compare/v0.1.7...v0.2.0
 [0.1.7]: https://github.com/Axemere-LLC/axemere-go/compare/v0.1.6...v0.1.7

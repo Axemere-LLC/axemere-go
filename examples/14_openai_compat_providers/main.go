@@ -2,7 +2,7 @@
 // mode via client.Execute() and proxy mode via the official openai-go SDK pointed at
 // cfg.ProxyURL(provider). Both are provider-agnostic — swap provider/model and the same
 // code works for any of: deepseek, mistral, xai, perplexity, groq, together, fireworks,
-// openrouter, nvidia-nim, upstage, qwen, moonshot, minimax, bytedance, stepfun, zhipu.
+// openrouter, nvidia-nim, upstage, qwen, moonshot, minimax, stepfun, zhipu.
 // All of them share OpenAI's exact request/response shape server-side
 // (internal/connectors/openai_compat), so one example covers all of them rather than
 // needing one per provider.

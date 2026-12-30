@@ -62,6 +62,28 @@ func main() {
 }
 ```
 
+## Attribution
+
+`WorkloadID`, `ProjectID`, `AccountID`, `CustomerID`, and `Labels` on `ExecuteRequest` all
+override the matching `Config` value for that one call (`Labels` merges instead of replacing;
+see below) — set defaults via `gateway.With*` functional options, then override per call when
+needed.
+
+## Labels
+
+Attribution labels (`gateway.WithLabels(...)` / `ExecuteRequest.Labels`) are capped at 100 per
+call. `ExecuteRequest.Labels` is merged on top of `Config.Labels`, not a replacement for it —
+per-call keys win on conflict, but config-only keys are kept. Labels over the cap (after merging),
+or with an invalid key/value (over 128 characters, or characters
+outside letters, digits, `-`, `_`, `.`), are dropped — the call still succeeds. When any are
+dropped, `Execute`'s `ExecuteResponse.LabelsDropped` (and `Stream`'s final `StreamChunk.LabelsDropped`)
+reports the count, reasons, and up to 10 of the dropped keys (never values), and a warning is
+logged via the standard `log/slog` default logger.
+
+In proxy mode (`cfg.ProxyURL(...)` with a raw `*http.Client`), this SDK never touches the
+response — the `X-MVGC-Labels-Dropped` header is on `resp.Header` of whatever HTTP call you make
+through the proxy, same as any other response header.
+
 ## Get a gateway
 
 - **Free tier** — self-hosted, single user, no account required. [Install →](https://axemere.ai/docs/free-gateway)

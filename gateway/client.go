@@ -8,13 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
 )
+
+// labelsDroppedHeader is the response header the gateway sets when it drops
+// one or more attribution labels (over the per-call cap, invalid key/value,
+// or an unparseable labels header on the request).
+const labelsDroppedHeader = "X-MVGC-Labels-Dropped"
 
 // Client is the Axemere Gateway SDK client.
 // Create one via NewClient; it is safe for concurrent use.
@@ -82,7 +89,13 @@ func (c *Client) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteRespo
 		return nil, &GatewayError{Message: "read response: " + err.Error(), StatusCode: resp.StatusCode, Err: err}
 	}
 
-	return parseExecuteResponse(resp.StatusCode, respBytes)
+	result, err := parseExecuteResponse(resp.StatusCode, respBytes)
+	if err != nil {
+		return nil, err
+	}
+	result.LabelsDropped = parseLabelsDroppedHeader(resp.Header.Get(labelsDroppedHeader))
+	logLabelsDropped(result.LabelsDropped)
+	return result, nil
 }
 
 // Stream sends a governed streaming request. It returns a channel that delivers
@@ -145,11 +158,14 @@ func (c *Client) Stream(ctx context.Context, req ExecuteRequest) (<-chan StreamC
 		}
 	}
 
+	labelsDropped := parseLabelsDroppedHeader(resp.Header.Get(labelsDroppedHeader))
+	logLabelsDropped(labelsDropped)
+
 	ch := make(chan StreamChunk, 8)
 	go func() {
 		defer func() { _ = resp.Body.Close() }()
 		defer close(ch)
-		readSSE(ctx, resp.Body, ch)
+		readSSE(ctx, resp.Body, ch, labelsDropped)
 	}()
 
 	return ch, nil
@@ -571,6 +587,7 @@ func parseExecuteResponse(statusCode int, body []byte) (*ExecuteResponse, error)
 		}
 		upgradeURL, _ := raw["upgrade_url"].(string)
 		retryAfter, _ := raw["retry_after"].(float64)
+		code, _ := raw["code"].(string)
 		return nil, &QuotaExceededError{
 			GatewayError: GatewayError{
 				Message:      msg,
@@ -579,6 +596,7 @@ func parseExecuteResponse(statusCode int, body []byte) (*ExecuteResponse, error)
 			},
 			UpgradeURL: upgradeURL,
 			RetryAfter: int(retryAfter),
+			Code:       code,
 		}
 	}
 
@@ -876,7 +894,9 @@ func extractErrorMessage(body map[string]any) string {
 
 // readSSE reads Server-Sent Events from r and sends StreamChunk values to ch.
 // It is run in a goroutine; ch is closed by the caller after this returns.
-func readSSE(ctx context.Context, r io.Reader, ch chan<- StreamChunk) {
+// labelsDropped was parsed from the initial response headers (it is not a
+// per-event field) and is attached to every final chunk this function sends.
+func readSSE(ctx context.Context, r io.Reader, ch chan<- StreamChunk, labelsDropped *LabelsDropped) {
 	scanner := bufio.NewScanner(r)
 	// Raise the per-line cap to 1MB; SSE data lines (full JSON events) can exceed
 	// the default 64KB bufio.Scanner limit and would otherwise abort the stream.
@@ -913,7 +933,7 @@ func readSSE(ctx context.Context, r io.Reader, ch chan<- StreamChunk) {
 		data := strings.TrimPrefix(line, "data: ")
 
 		if data == "[DONE]" {
-			send(StreamChunk{IsFinal: true, RecordID: recordID, Metering: metering})
+			send(StreamChunk{IsFinal: true, RecordID: recordID, Metering: metering, LabelsDropped: labelsDropped})
 			return
 		}
 
@@ -953,7 +973,7 @@ func readSSE(ctx context.Context, r io.Reader, ch chan<- StreamChunk) {
 			}
 
 			if finishReason != "" && finishReason != "null" {
-				send(StreamChunk{IsFinal: true, RecordID: recordID, Metering: metering})
+				send(StreamChunk{IsFinal: true, RecordID: recordID, Metering: metering, LabelsDropped: labelsDropped})
 				return
 			}
 			continue
@@ -973,7 +993,7 @@ func readSSE(ctx context.Context, r io.Reader, ch chan<- StreamChunk) {
 
 		// Anthropic message_stop signals end of stream.
 		if evType, _ := event["type"].(string); evType == "message_stop" {
-			send(StreamChunk{IsFinal: true, RecordID: recordID, Metering: metering})
+			send(StreamChunk{IsFinal: true, RecordID: recordID, Metering: metering, LabelsDropped: labelsDropped})
 			return
 		}
 	}
@@ -984,7 +1004,74 @@ func readSSE(ctx context.Context, r io.Reader, ch chan<- StreamChunk) {
 	}
 
 	// Reached EOF without [DONE]; send final chunk anyway.
-	send(StreamChunk{IsFinal: true, RecordID: recordID, Metering: metering})
+	send(StreamChunk{IsFinal: true, RecordID: recordID, Metering: metering, LabelsDropped: labelsDropped})
+}
+
+// logLabelsDropped emits a warning via the standard slog default logger when
+// the gateway reports dropped labels, so a caller who never reads
+// ExecuteResponse.LabelsDropped / StreamChunk.LabelsDropped still sees it
+// surfaced somewhere. Uses slog rather than adding a logging dependency; a
+// caller that wants this silenced can configure slog's default handler/level.
+func logLabelsDropped(d *LabelsDropped) {
+	if d == nil {
+		return
+	}
+	slog.Warn("axemere gateway dropped attribution labels",
+		"count", d.Count,
+		"reasons", d.Reasons,
+		"keys", d.Keys,
+	)
+}
+
+// parseLabelsDroppedHeader parses the X-MVGC-Labels-Dropped response header,
+// formatted as "<count>; reasons=<csv>; keys=<csv>" (keys only — label values
+// are never included). Returns nil when raw is empty (nothing was dropped).
+//
+// Parsing is lenient: an unparseable count defaults to 0 rather than
+// discarding the whole header, since the gateway is the sole producer of
+// this format and a strict parser would only turn a minor server-side
+// formatting change into a client-side crash.
+func parseLabelsDroppedHeader(raw string) *LabelsDropped {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+
+	d := &LabelsDropped{}
+	for i, part := range strings.Split(raw, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if i == 0 {
+			d.Count, _ = strconv.Atoi(part)
+			continue
+		}
+		key, value, found := strings.Cut(part, "=")
+		if !found {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "reasons":
+			d.Reasons = splitTrimmedCSV(value)
+		case "keys":
+			d.Keys = splitTrimmedCSV(value)
+		}
+	}
+	return d
+}
+
+// splitTrimmedCSV splits a comma-separated header value into trimmed,
+// non-empty parts.
+func splitTrimmedCSV(value string) []string {
+	var result []string
+	for part := range strings.SplitSeq(value, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			result = append(result, part)
+		}
+	}
+	return result
 }
 
 // isTimeoutErr reports whether err is a deadline exceeded / timeout error.
