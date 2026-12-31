@@ -143,6 +143,50 @@ func TestExecute_Success_OpenAIStyle(t *testing.T) {
 	}
 }
 
+func TestExecute_OpenAIFormat_ListContent_ExtractsTextSkipsThinking(t *testing.T) {
+	// axemere-sdks#56: reasoning models (e.g. mistral-large-latest) send
+	// message.content as a list of typed blocks instead of a plain string.
+	response := map[string]any{
+		"record_id": "rec_mistral_1",
+		"provider":  "mistral",
+		"model":     "mistral-large-latest",
+		"provider_response": map[string]any{
+			"choices": []any{
+				map[string]any{
+					"message": map[string]any{
+						"content": []any{
+							map[string]any{
+								"type":     "thinking",
+								"thinking": []any{map[string]any{"type": "text", "text": "reasoning..."}},
+							},
+							map[string]any{"type": "text", "text": "Hello there!"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	resp, err := c.Execute(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "mistral",
+		Model:    "mistral-large-latest",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if resp.Content != "Hello there!" {
+		t.Errorf("want content %q, got %q", "Hello there!", resp.Content)
+	}
+}
+
 func TestExecute_LabelsDropped(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -1623,6 +1667,46 @@ func TestStream_BasicSSE(t *testing.T) {
 	}
 	if finalChunk.Metering.TokensIn != 5 {
 		t.Errorf("want TokensIn=5, got %d", finalChunk.Metering.TokensIn)
+	}
+}
+
+func TestStream_OpenAIFormat_ListContent_ExtractsTextSkipsThinking(t *testing.T) {
+	// axemere-sdks#56: reasoning models (e.g. mistral-large-latest) send
+	// delta.content as a list of typed blocks instead of a plain string.
+	sseBody := `data: {"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"reasoning..."}]}]},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{"content":[{"type":"thinking","thinking":[]},{"type":"text","text":"Hello there!"}]},"finish_reason":"stop"}]}
+
+`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, sseBody)
+	}))
+	defer srv.Close()
+
+	c := makeClient(t, srv.URL)
+	ch, err := c.Stream(context.Background(), gateway.ExecuteRequest{
+		Messages: []gateway.Message{{Role: "user", Content: "hi"}},
+		Provider: "mistral",
+		Model:    "mistral-large-latest",
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+
+	var content strings.Builder
+	for chunk := range ch {
+		if chunk.Err != nil {
+			t.Fatalf("stream error: %v", chunk.Err)
+		}
+		if !chunk.IsFinal {
+			content.WriteString(chunk.Content)
+		}
+	}
+
+	if content.String() != "Hello there!" {
+		t.Errorf("want content %q, got %q", "Hello there!", content.String())
 	}
 }
 

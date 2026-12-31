@@ -7,6 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- An OpenAI-format `message.content`/`delta.content` that's a list of typed blocks (reasoning
+  models, e.g. `mistral-large-latest`, send `{"type": "thinking", ...}` alongside
+  `{"type": "text", ...}`) failed its `.(string)` type assertion and silently resolved to an
+  empty string — dropping all visible output for both buffered and streaming calls, with no
+  error. Now extracts and concatenates only `{"type": "text", ...}` blocks, matching how the
+  `anthropic`/`cohere` branches already handled block-shaped content.
+
+---
+
+## [2.0.0] - 2026-12-30
+
 ### Changed
 - Version synchronized with the Python and Node SDKs at `v2.0.0` — all three support identical
   functionality, and version numbers will be kept in sync going forward.
@@ -104,7 +116,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ### Fixed
 - `gateway`: `Execute()` now correctly extracts response content and model from `result.body` (the gateway's standard response shape) instead of a `provider_response` top-level field that the gateway does not emit.
 
-[Unreleased]: https://github.com/Axemere-LLC/axemere-go/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/Axemere-LLC/axemere-go/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/Axemere-LLC/axemere-go/compare/v0.3.1...v2.0.0
 [0.3.1]: https://github.com/Axemere-LLC/axemere-go/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Axemere-LLC/axemere-go/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Axemere-LLC/axemere-go/compare/v0.1.7...v0.2.0

@@ -748,9 +748,7 @@ func extractContent(raw map[string]any) string {
 	if choices, ok := body["choices"].([]any); ok && len(choices) > 0 {
 		if choice, ok := choices[0].(map[string]any); ok {
 			if msg, ok := choice["message"].(map[string]any); ok {
-				if content, ok := msg["content"].(string); ok {
-					return content
-				}
+				return extractDeltaContentText(msg["content"])
 			}
 		}
 	}
@@ -876,6 +874,33 @@ func extractToolCalls(raw map[string]any) []ToolCall {
 // extractErrorMessage pulls a human-readable message out of a provider error
 // body shaped like {"error": {"message": "..."}} (OpenAI/Anthropic) or
 // {"error": "..."}. Falls back to the raw body when neither shape matches.
+// extractDeltaContentText extracts plain text from an OpenAI-format
+// content/delta.content value, which is usually a string but can be a list
+// of typed blocks for reasoning models (e.g. mistral-large-latest sends
+// {"type": "thinking", ...} alongside {"type": "text", ...}). Returns "" for
+// anything else rather than a lossy conversion, so callers never get
+// garbage where a string is promised.
+func extractDeltaContentText(content any) string {
+	if s, ok := content.(string); ok {
+		return s
+	}
+	blocks, ok := content.([]any)
+	if !ok {
+		return ""
+	}
+	var text strings.Builder
+	for _, b := range blocks {
+		block, ok := b.(map[string]any)
+		if !ok || block["type"] != "text" {
+			continue
+		}
+		if t, ok := block["text"].(string); ok {
+			text.WriteString(t)
+		}
+	}
+	return text.String()
+}
+
 func extractErrorMessage(body map[string]any) string {
 	if body == nil {
 		return ""
@@ -963,7 +988,7 @@ func readSSE(ctx context.Context, r io.Reader, ch chan<- StreamChunk, labelsDrop
 		if choices, ok := event["choices"].([]any); ok && len(choices) > 0 {
 			choice, _ := choices[0].(map[string]any)
 			delta, _ := choice["delta"].(map[string]any)
-			content, _ := delta["content"].(string)
+			content := extractDeltaContentText(delta["content"])
 			finishReason, _ := choice["finish_reason"].(string)
 
 			if content != "" {
